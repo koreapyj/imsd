@@ -1,0 +1,3 @@
+# Include inside your nftables input chain before drop/reject.
+meta l4proto esp accept comment "imsd: IPsec ESP"
+meta ipsec exists accept comment "imsd: IPsec decapsulated traffic"

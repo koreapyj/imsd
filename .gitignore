@@ -1,0 +1,13 @@
+/build/
+/.testout/
+/src/build/
+/src/.testout/
+/data/carriers.tsv
+/debian/.debhelper/
+/debian/imsd/
+/debian/imsd.substvars
+/debian/files
+/debian/*.debhelper.log
+/debian/debhelper-build-stamp
+*.o
+*.d

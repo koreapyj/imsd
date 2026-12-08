@@ -1,0 +1,5 @@
+imsd (0.1-21) unstable; urgency=medium
+
+  * Initial standalone package migrated from OpenWrt package/msm8916/imsd (release 21).
+
+ -- Yoonji Park <koreapyj@dcmys.kr>  Mon, 07 Dec 2026 00:46:00 +0000

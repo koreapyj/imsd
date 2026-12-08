@@ -1,0 +1,42 @@
+#!/usr/bin/make -f
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+DPKG_EXPORT_BUILDFLAGS = 1
+include /usr/share/dpkg/buildflags.mk
+include /usr/share/dpkg/pkg-info.mk
+
+PLATFORM := linux
+IMSD_WITH_G722 ?= 1
+IMSD_WITH_OPUS ?= 1
+ENABLE_CS ?= 0
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	$(MAKE) imsd data/carriers.tsv \
+		PLATFORM=$(PLATFORM) \
+		VERSION="$(DEB_VERSION)" \
+		OUT="$(CURDIR)/build" \
+		IMSD_WITH_G722=$(IMSD_WITH_G722) \
+		IMSD_WITH_OPUS=$(IMSD_WITH_OPUS) \
+		ENABLE_CS=$(ENABLE_CS)
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	$(MAKE) test \
+		STRICT_TESTS=1 \
+		ENABLE_CS=$(ENABLE_CS) \
+		TESTOUT="$(CURDIR)/.testout"
+endif
+
+override_dh_auto_install:
+	$(MAKE) install \
+		PLATFORM=$(PLATFORM) \
+		OUT="$(CURDIR)/build" \
+		DESTDIR="$(CURDIR)/debian/imsd" \
+		PREFIX=/usr
+	install -D -m 0644 debian/imsd.conf "$(CURDIR)/debian/imsd/etc/imsd/default.conf"
+
+override_dh_auto_clean:
+	$(MAKE) clean OUT="$(CURDIR)/build" TESTOUT="$(CURDIR)/.testout"

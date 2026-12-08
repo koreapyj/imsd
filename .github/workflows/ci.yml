@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Debian test image
+        run: docker build -t imsd-debian-test -f docker/Dockerfile.debian docker
+
+      - name: Run unit tests, ASan/UBSan, and TSan
+        run: |
+          docker run --rm --security-opt seccomp=unconfined \
+            -v "${{ github.workspace }}:/src" \
+            imsd-debian-test \
+            bash -euo pipefail -c '
+              make test STRICT_TESTS=1
+              make test-asan STRICT_TESTS=1
+              make test-tsan STRICT_TESTS=1
+            '
+
+  deb:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - { name: debian-trixie, image: debian:trixie }
+          - { name: ubuntu-resolute, image: ubuntu:resolute }
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.arch != 'amd64'
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build packaging image (${{ matrix.distro.name }}/${{ matrix.arch }})
+        run: |
+          docker buildx build \
+            --platform "linux/${{ matrix.arch }}" \
+            --build-arg "BASE_IMAGE=${{ matrix.distro.image }}" \
+            --load \
+            -t "imsd-${{ matrix.distro.name }}:${{ matrix.arch }}" \
+            -f docker/Dockerfile.debian docker
+
+      - name: Build and verify .deb (${{ matrix.distro.name }}/${{ matrix.arch }})
+        run: |
+          mkdir -p "${{ runner.temp }}/deb-out"
+          EXTRA_ENV=()
+          if [ "${{ matrix.arch }}" != "amd64" ]; then
+            EXTRA_ENV=(-e DEB_BUILD_OPTIONS=nocheck)
+          fi
+          docker run --rm \
+            --platform "linux/${{ matrix.arch }}" \
+            "${EXTRA_ENV[@]}" \
+            -v "${{ github.workspace }}:/src:ro" \
+            -v "${{ runner.temp }}/deb-out:/out" \
+            "imsd-${{ matrix.distro.name }}:${{ matrix.arch }}" \
+            bash -euo pipefail -c '
+              cp -a /src /tmp/imsd
+              cd /tmp/imsd
+              dpkg-buildpackage -us -uc -b
+              deb=(/tmp/imsd_*.deb)
+              dpkg-deb -I "${deb[0]}"
+              dpkg-deb -c "${deb[0]}"
+              cp -v "${deb[@]}" /out/
+              chmod 0644 /out/*.deb
+            '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imsd-${{ matrix.distro.name }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/deb-out/*.deb
+
+  openwrt-apk:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: armsr-armv8
+            image: openwrt/sdk:armsr-armv8-openwrt-25.12
+          - name: x86-64
+            image: openwrt/sdk:x86-64-openwrt-25.12
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build OpenWrt .apk (${{ matrix.name }})
+        run: |
+          mkdir -p "${{ runner.temp }}/apk-out"
+          chmod 0777 "${{ runner.temp }}/apk-out"
+          docker run --rm \
+            -e UPSTREAM_URL=https://downloads.openwrt.org \
+            -v "${{ github.workspace }}:/src:ro" \
+            -v "${{ runner.temp }}/apk-out:/out" \
+            "${{ matrix.image }}" \
+            bash -euo pipefail -c '
+              [ -x ./scripts/feeds ] || bash ./setup.sh
+              ./scripts/feeds update base packages
+              ./scripts/feeds install libqmi libqrtr-glib glib2 libmnl opus nftables
+              ln -s /src/openwrt package/imsd
+              make defconfig
+
+              sed -i -e "/CONFIG_PACKAGE_imsd/d" -e "/CONFIG_LIBQMI_COLLECTION_/d" .config
+              printf "CONFIG_PACKAGE_imsd=m\nCONFIG_LIBQMI_COLLECTION_FULL=y\n# CONFIG_LIBQMI_COLLECTION_BASIC is not set\n# CONFIG_LIBQMI_COLLECTION_MINIMAL is not set\n" >> .config
+              make defconfig
+              make package/imsd/compile V=s -j"$(nproc)"
+              find bin/packages -name "imsd-*.apk" -exec cp -v {} /out/ \;
+              test -n "$(ls /out/imsd-*.apk)"
+            '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imsd-openwrt-${{ matrix.name }}
+          path: ${{ runner.temp }}/apk-out/*.apk

@@ -1,0 +1,36 @@
+Source: imsd
+Section: net
+Priority: optional
+Maintainer: Yoonji Park <koreapyj@dcmys.kr>
+Rules-Requires-Root: no
+Build-Depends:
+ debhelper-compat (= 13),
+ libglib2.0-dev,
+ libmnl-dev,
+ libopencore-amrnb-dev,
+ libopencore-amrwb-dev,
+ libopus-dev,
+ libqmi-glib-dev,
+ libqrtr-glib-dev,
+ libvo-amrwbenc-dev,
+ pkgconf | pkg-config,
+ python3
+Standards-Version: 4.7.0
+
+Package: imsd
+Architecture: linux-any
+Depends:
+ ${misc:Depends},
+ ${shlibs:Depends},
+ libqmi-proxy,
+ nftables
+Recommends:
+ ca-certificates
+Description: AP side IMS stack daemon (voice, SMS, and MMS for LAN SIP clients)
+ Single-process IMS user agent for Linux devices with Qualcomm QMI modems:
+ modem handling over libqmi (ISIM identity, IMS and MMS bearers, rmnet/QMAP
+ netdevs), 3GPP Gm registration with sec-agree IPsec (TS 33.203), SIP
+ transactions, voice calls, SMS and MMS reception between the cellular
+ network and LAN SIP clients (softphones, ATAs), media engine (AMR-NB/WB,
+ Opus, G.722, G.711 A-law transcoding), and MMS over the IMS PDN or an
+ on-demand MMS data bearer with an nftables traffic guard.

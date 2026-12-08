@@ -1,0 +1,5 @@
+# plmn	name	mmsc	sms_psi	mms_apn	mms_ip_type	mms_proxy	mms_proxy_port	mms_user_agent	mms_accept	tested
+45006	LG U+	http://omammsc.uplus.co.kr:9084	sip:ipsmgw.lte-lguplus.co.kr				0			1
+45005	SK Telecom	http://omms.nate.com:9082/oma_mms		lte.sktelecom.com	ipv4v6	smart.nate.com	9093	Android-Mms/2.0	*/*, application/vnd.wap.mms-message, application/vnd.wap.sic	1
+45011	Korea Cable Telecom (SKT MVNO)	http://omms.nate.com:9082/oma_mms		lte.sktelecom.com	ipv4v6	smart.nate.com	9093	Android-Mms/2.0	*/*, application/vnd.wap.mms-message, application/vnd.wap.sic	1
+45008	KT	http://mmsc.ktfwing.com:9082		lte.ktfwing.com	ipv4v6		0			0
