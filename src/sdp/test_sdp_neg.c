@@ -601,6 +601,121 @@ static void test_lan_client_answer(void)
 	CHECK(sdpn_from_answer(&OFF, &ANS, &N) == 0 && N.dtmf_pt == 96 && N.dtmf_pt_recv == 101);
 }
 
+static void test_lan_amr_passthrough(void)
+{
+	struct sdpn_lan_cfg cfg;
+	struct buf b;
+	const char *text;
+
+	/* 1. MT offer with AMR-WB BE primary + OA alt + telephone-event/16000 + LAN codecs */
+	sdpn_lan_cfg_default(&cfg);
+	cfg.amr_passthrough = SDPN_C_AMRWB;
+	cfg.amr_oa = false;
+	cfg.amr_mode_set = 0;
+	CHECK(sdpn_lan_offer(&cfg, &org, &rtp4, &OFF) == 0);
+	buf_init(&b, 0);
+	CHECK(sdp_write(&OFF, &b) == 0);
+	text = buf_cstr(&b);
+	CHECK(strstr(text, "m=audio 50010 RTP/AVP 104 100 111 9 8 107 101 102\r\n") != NULL);
+	CHECK(strstr(text, "a=rtpmap:104 AMR-WB/16000/1\r\n") != NULL);
+	CHECK(strstr(text, "a=fmtp:104 mode-change-capability=2;max-red=0\r\n") != NULL);
+	CHECK(strstr(text, "a=rtpmap:100 AMR-WB/16000/1\r\n") != NULL);
+	CHECK(strstr(text, "a=fmtp:100 octet-align=1;mode-change-capability=2;max-red=0\r\n") != NULL);
+	CHECK(strstr(text, "a=rtpmap:107 telephone-event/16000/1\r\n") != NULL);
+	buf_free(&b);
+
+	/* Client answers MT offer with AMR-WB OA (PT 100) + telephone-event/16000 */
+	CHECK(parse_into(&ANS, lan_sdp("m=audio 4002 RTP/AVP 100 107\r\n"
+				       "a=rtpmap:100 AMR-WB/16000/1\r\n"
+				       "a=fmtp:100 octet-align=1\r\n"
+				       "a=rtpmap:107 telephone-event/16000\r\n")) == 0);
+	CHECK(sdpn_from_answer(&OFF, &ANS, &N) == 0 && N.codec == SDPN_C_AMRWB && N.octet_align &&
+	      N.pt_send == 100 && N.pt_recv == 100 && N.dtmf_pt == 107 && N.dtmf_clock == 16000);
+
+	/* 2. MT offer with AMR-NB OA primary + mode-set=7 */
+	sdpn_lan_cfg_default(&cfg);
+	cfg.carrier_wideband = false;
+	cfg.amr_passthrough = SDPN_C_AMRNB;
+	cfg.amr_oa = true;
+	cfg.amr_mode_set = 1u << 7;
+	CHECK(sdpn_lan_offer(&cfg, &org, &rtp4, &OFF) == 0);
+	buf_init(&b, 0);
+	CHECK(sdp_write(&OFF, &b) == 0);
+	text = buf_cstr(&b);
+	CHECK(strstr(text, "m=audio 50010 RTP/AVP 104 100 8 111 9 101 102\r\n") != NULL);
+	CHECK(strstr(text, "a=rtpmap:104 AMR/8000/1\r\n") != NULL);
+	CHECK(strstr(text, "a=fmtp:104 octet-align=1;mode-change-capability=2;max-red=0;mode-set=7\r\n") != NULL);
+	CHECK(strstr(text, "a=fmtp:100 mode-change-capability=2;max-red=0;mode-set=7\r\n") != NULL);
+	buf_free(&b);
+
+	/* 3. MO answer: client offers AMR-WB (BE + OA) + Opus + PCMA; carrier negotiated AMR-WB OA */
+	sdpn_lan_cfg_default(&cfg);
+	cfg.amr_passthrough = SDPN_C_AMRWB;
+	cfg.amr_oa = true;
+	CHECK(parse_into(&OFF, lan_sdp("m=audio 4000 RTP/AVP 111 98 99 8 106 101\r\n"
+				       "a=rtpmap:111 opus/48000/2\r\n"
+				       "a=rtpmap:98 AMR-WB/16000/1\r\n"
+				       "a=fmtp:98 octet-align=0\r\n"
+				       "a=rtpmap:99 AMR-WB/16000/1\r\n"
+				       "a=fmtp:99 octet-align=1\r\n"
+				       "a=rtpmap:106 telephone-event/16000\r\n"
+				       "a=rtpmap:101 telephone-event/8000\r\n")) == 0);
+	CHECK(sdpn_lan_answer(&cfg, &OFF, &org, &rtp4, &ANS, &N) == 0 && N.codec == SDPN_C_AMRWB &&
+	      N.pt_send == 99 && N.octet_align && N.dtmf_pt == 106 && N.dtmf_clock == 16000);
+
+	/* 4. MO answer: client only offers AMR-WB OA while carrier is BE -> still picks AMR-WB OA for lossless repack */
+	cfg.amr_oa = false;
+	CHECK(parse_into(&OFF, lan_sdp("m=audio 4000 RTP/AVP 111 99 8\r\n"
+				       "a=rtpmap:111 opus/48000/2\r\n"
+				       "a=rtpmap:99 AMR-WB/16000/1\r\n"
+				       "a=fmtp:99 octet-align=1\r\n")) == 0);
+	CHECK(sdpn_lan_answer(&cfg, &OFF, &org, &rtp4, &ANS, &N) == 0 && N.codec == SDPN_C_AMRWB &&
+	      N.pt_send == 99 && N.octet_align);
+
+	/* 5. MO answer: carrier AMR-NB mode-set=7, client omits mode-set -> answer carries mode-set=7 */
+	sdpn_lan_cfg_default(&cfg);
+	cfg.carrier_wideband = false;
+	cfg.amr_passthrough = SDPN_C_AMRNB;
+	cfg.amr_oa = false;
+	cfg.amr_mode_set = 1u << 7;
+	CHECK(parse_into(&OFF, lan_sdp("m=audio 4000 RTP/AVP 96 8 101\r\n"
+				       "a=rtpmap:96 AMR/8000\r\n"
+				       "a=rtpmap:101 telephone-event/8000\r\n")) == 0);
+	CHECK(sdpn_lan_answer(&cfg, &OFF, &org, &rtp4, &ANS, &N) == 0 && N.codec == SDPN_C_AMRNB &&
+	      N.pt_send == 96 && !N.octet_align && N.mode_set == (1u << 7));
+	buf_init(&b, 0);
+	CHECK(sdp_write(&ANS, &b) == 0);
+	CHECK(strstr(buf_cstr(&b), "mode-set=7") != NULL);
+	buf_free(&b);
+
+	/* 6. MO answer: incompatible client mode-set (0,2,4 vs carrier 7) -> falls back to PCMA */
+	CHECK(parse_into(&OFF, lan_sdp("m=audio 4000 RTP/AVP 96 8\r\n"
+				       "a=rtpmap:96 AMR/8000\r\n"
+				       "a=fmtp:96 mode-set=0,2,4\r\n")) == 0);
+	CHECK(sdpn_lan_answer(&cfg, &OFF, &org, &rtp4, &ANS, &N) == 0 && N.codec == SDPN_C_PCMA && N.pt_send == 8);
+
+	/* 7. MO answer: client restricts mode-set while carrier is unrestricted -> falls back to PCMA */
+	cfg.amr_mode_set = 0;
+	CHECK(sdpn_lan_answer(&cfg, &OFF, &org, &rtp4, &ANS, &N) == 0 && N.codec == SDPN_C_PCMA && N.pt_send == 8);
+
+	/* 8. Non-AMR client with amr_passthrough enabled still gets Opus */
+	sdpn_lan_cfg_default(&cfg);
+	cfg.amr_passthrough = SDPN_C_AMRWB;
+	CHECK(parse_into(&OFF, lan_sdp("m=audio 4000 RTP/AVP 111 8\r\n"
+				       "a=rtpmap:111 opus/48000/2\r\n")) == 0);
+	CHECK(sdpn_lan_answer(&cfg, &OFF, &org, &rtp4, &ANS, &N) == 0 && N.codec == SDPN_C_OPUS && N.pt_send == 111);
+
+	/* 9. AMR-only client accepted during MO preliminary validation (allow_any_amr) and cross-AMR fallback */
+	sdpn_lan_cfg_default(&cfg);
+	cfg.allow_any_amr = true;
+	CHECK(parse_into(&OFF, lan_sdp("m=audio 4000 RTP/AVP 98\r\n"
+				       "a=rtpmap:98 AMR-WB/16000\r\n")) == 0);
+	CHECK(sdpn_lan_answer(&cfg, &OFF, &org, &rtp4, &ANS, &N) == 0 && N.codec == SDPN_C_AMRWB && N.pt_send == 98);
+	cfg.allow_any_amr = false;
+	cfg.amr_passthrough = SDPN_C_AMRNB;
+	CHECK(sdpn_lan_answer(&cfg, &OFF, &org, &rtp4, &ANS, &N) == 0 && N.codec == SDPN_C_AMRWB && N.pt_send == 98);
+}
+
 static void test_mode_set(void)
 {
 	uint32_t m = 0;
@@ -681,6 +796,7 @@ int main(void)
 	test_lan_offer();
 	test_lan_answers();
 	test_lan_client_answer();
+	test_lan_amr_passthrough();
 	test_mode_set();
 	test_reoffer();
 	test_neg_fuzz();

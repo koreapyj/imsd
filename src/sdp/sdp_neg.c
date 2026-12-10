@@ -631,6 +631,9 @@ void sdpn_lan_cfg_default(struct sdpn_lan_cfg *c)
 	c->pt_pcma = 8;
 	c->pt_dtmf8 = 101;
 	c->pt_dtmf48 = 102;
+	c->pt_amr_primary = 104;
+	c->pt_amr_alt = 100;
+	c->pt_dtmf16 = 107;
 	c->dtmf48 = true;
 	c->ptime = 20;
 	c->session_name = "imsd";
@@ -667,17 +670,79 @@ static int opus_fmtp(char *out, size_t n, int rate)
 	return (k < 0 || (size_t)k >= n) ? -1 : 0;
 }
 
+static bool is_amr_codec(enum sdpn_codec c)
+{
+	return c == SDPN_C_AMRWB || c == SDPN_C_AMRNB;
+}
+
+static uint32_t amr_all_modes(enum sdpn_codec c)
+{
+	return c == SDPN_C_AMRWB ? 0x1ffu : 0xffu;
+}
+
+/* Pick an AMR format from the LAN client's offer matching cfg->amr_passthrough with a compatible mode-set.
+ * Prefers the variant whose octet-align matches cfg->amr_oa, falling back to the alternate OA (the bridge
+ * repacks BE<->OA losslessly). Returns format index or -1. */
+static int select_lan_amr(const struct sdpn_lan_cfg *cfg, const struct sdp *offer, const struct sdp_media *om,
+			  struct cpar *out_par)
+{
+	uint32_t all, eff_c;
+	int i, alt = -1;
+	struct cpar alt_par;
+
+	if (!is_amr_codec(cfg->amr_passthrough))
+		return -1;
+	all = amr_all_modes(cfg->amr_passthrough);
+	eff_c = cfg->amr_mode_set ? (cfg->amr_mode_set & all) : all;
+	if (!eff_c)
+		return -1;
+	for (i = 0; i < om->nfmt; i++) {
+		struct cpar p;
+		uint32_t eff_l;
+
+		if (fmt_codec(offer, &om->fmt[i]) != cfg->amr_passthrough)
+			continue;
+		if (params_parse(offer, &om->fmt[i], cfg->amr_passthrough, &p) < 0)
+			continue;
+		eff_l = p.mode_set ? p.mode_set : all;
+		/* Every mode the carrier may send must be accepted by the client for lossless passthrough. */
+		if ((eff_c & ~eff_l) != 0)
+			continue;
+		if (p.oa == cfg->amr_oa) {
+			*out_par = p;
+			out_par->mode_set = cfg->amr_mode_set;
+			return i;
+		}
+		if (alt < 0) {
+			alt = i;
+			alt_par = p;
+		}
+	}
+	if (alt >= 0) {
+		*out_par = alt_par;
+		out_par->mode_set = cfg->amr_mode_set;
+	}
+	return alt;
+}
+
 int sdpn_lan_offer(const struct sdpn_lan_cfg *cfg, const struct sdp_origin *org, const struct addr *rtp,
 		   struct sdp *out)
 {
 	enum sdpn_codec pref[4];
-	int npref, i, r = 0, pts[6], np = 0;
+	int npref, i, r = 0, pts[10], np = 0;
 	struct sdp_media *m;
-	char fp[128];
-	bool opus = false;
+	char fp[160];
+	bool opus = false, amr = false;
 
 	if (!cfg || !org || !rtp || !out || addr_port(rtp) == 0)
 		return SDPN_E_ARG;
+	if (cfg->amr_passthrough != SDPN_C_NONE) {
+		if (!is_amr_codec(cfg->amr_passthrough))
+			return SDPN_E_BUILD;
+		amr = true;
+		pts[np++] = cfg->pt_amr_primary;
+		pts[np++] = cfg->pt_amr_alt;
+	}
 	lan_pref(cfg, pref, &npref);
 	for (i = 0; i < npref; i++) {
 		if (pref[i] == SDPN_C_OPUS) {
@@ -688,9 +753,11 @@ int sdpn_lan_offer(const struct sdpn_lan_cfg *cfg, const struct sdp_origin *org,
 		} else if (pref[i] == SDPN_C_PCMA) {
 			pts[np++] = cfg->pt_pcma;
 		} else {
-			return SDPN_E_BUILD;	/* AMR is not offered to LAN phones */
+			return SDPN_E_BUILD;	/* AMR is offered via cfg->amr_passthrough, not pref[] */
 		}
 	}
+	if (amr && cfg->amr_passthrough == SDPN_C_AMRWB)
+		pts[np++] = cfg->pt_dtmf16;
 	pts[np++] = cfg->pt_dtmf8;
 	if (opus && cfg->dtmf48)
 		pts[np++] = cfg->pt_dtmf48;
@@ -705,6 +772,27 @@ int sdpn_lan_offer(const struct sdpn_lan_cfg *cfg, const struct sdp_origin *org,
 	m = sdp_add_media(out, "audio", addr_port(rtp), "RTP/AVP");
 	if (!m)
 		return SDPN_E_BUILD;
+	if (amr) {
+		const char *enc = sdpn_codec_name(cfg->amr_passthrough);
+		uint32_t clk = sdpn_codec_rtp_clock(cfg->amr_passthrough);
+		struct cpar p1, p2;
+
+		memset(&p1, 0, sizeof(p1));
+		p1.oa = cfg->amr_oa;
+		p1.oa_present = cfg->amr_oa;
+		p1.mode_set = cfg->amr_mode_set;
+		if (amr_fmtp(fp, sizeof(fp), &p1) < 0)
+			return SDPN_E_BUILD;
+		r |= sdp_add_fmt(out, m, cfg->pt_amr_primary, enc, clk, 1, fp);
+
+		memset(&p2, 0, sizeof(p2));
+		p2.oa = !cfg->amr_oa;
+		p2.oa_present = !cfg->amr_oa;
+		p2.mode_set = cfg->amr_mode_set;
+		if (amr_fmtp(fp, sizeof(fp), &p2) < 0)
+			return SDPN_E_BUILD;
+		r |= sdp_add_fmt(out, m, cfg->pt_amr_alt, enc, clk, 1, fp);
+	}
 	for (i = 0; i < npref; i++) {
 		switch (pref[i]) {
 		case SDPN_C_OPUS:
@@ -719,6 +807,8 @@ int sdpn_lan_offer(const struct sdpn_lan_cfg *cfg, const struct sdp_origin *org,
 			r |= sdp_add_fmt(out, m, cfg->pt_pcma, "PCMA", 8000, 1, NULL);
 		}
 	}
+	if (amr && cfg->amr_passthrough == SDPN_C_AMRWB)
+		r |= sdp_add_fmt(out, m, cfg->pt_dtmf16, "telephone-event", 16000, 1, "0-15");
 	r |= sdp_add_fmt(out, m, cfg->pt_dtmf8, "telephone-event", 8000, 1, "0-15");
 	if (opus && cfg->dtmf48)
 		r |= sdp_add_fmt(out, m, cfg->pt_dtmf48, "telephone-event", 48000, 1, "0-15");
@@ -734,7 +824,7 @@ int sdpn_lan_answer(const struct sdpn_lan_cfg *cfg, const struct sdp *offer, con
 	int npref, fi, idx = 0;
 	const struct sdp_media *om;
 	struct cpar par;
-	char fp[128];
+	char fp[160];
 	struct answer_ctx x;
 
 	if (!cfg || check_args(offer, org, rtp, answer))
@@ -742,8 +832,16 @@ int sdpn_lan_answer(const struct sdpn_lan_cfg *cfg, const struct sdp *offer, con
 	om = first_audio(offer, &idx, true);
 	if (!om)
 		return SDPN_E_NOMEDIA;
-	lan_pref(cfg, pref, &npref);
-	fi = select_codec(offer, om, pref, npref, cfg->honour_client_order, &par);
+	fi = select_lan_amr(cfg, offer, om, &par);
+	if (fi < 0) {
+		lan_pref(cfg, pref, &npref);
+		fi = select_codec(offer, om, pref, npref, cfg->honour_client_order, &par);
+	}
+	if (fi < 0 && (cfg->allow_any_amr || is_amr_codec(cfg->amr_passthrough))) {
+		static const enum sdpn_codec amr_fb[2] = { SDPN_C_AMRWB, SDPN_C_AMRNB };
+
+		fi = select_codec(offer, om, amr_fb, 2, cfg->honour_client_order, &par);
+	}
 	if (fi < 0)
 		return SDPN_E_NOCODEC;
 	memset(&x, 0, sizeof(x));
@@ -752,6 +850,10 @@ int sdpn_lan_answer(const struct sdpn_lan_cfg *cfg, const struct sdp *offer, con
 	x.codec_ch = x.codec == SDPN_C_OPUS ? 2 : 1;
 	if (x.codec == SDPN_C_OPUS) {
 		if (opus_fmtp(fp, sizeof(fp), lan_opus_rate(cfg)) < 0)
+			return SDPN_E_BUILD;
+		x.codec_fmtp = fp;
+	} else if (is_amr_codec(x.codec)) {
+		if (amr_fmtp(fp, sizeof(fp), &par) < 0)
 			return SDPN_E_BUILD;
 		x.codec_fmtp = fp;
 	}

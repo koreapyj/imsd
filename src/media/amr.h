@@ -83,6 +83,11 @@ static inline size_t amr_frame_storage_len(const struct amr_frame *fr)
 {
 	return 1u + fr->nbytes;
 }
+/* 3GPP TS 26.201 AMR-WB SID (FT=9, 5 payload bytes in st[1..5]): bit 35 (st[5] & 0x10) is STI (0 = SID_FIRST, 1 = SID_UPDATE) */
+static inline bool amr_wb_sid_is_first(const uint8_t *st)
+{
+	return (st[5] & 0x10) == 0;
+}
 
 /* ---- mode-set (RFC 4867 sec. 8.1) and CMR helpers ---- */
 

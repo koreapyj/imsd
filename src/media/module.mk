@@ -31,4 +31,4 @@ ifeq ($(IMSD_WITH_G722),1)
 MEDIA_SRCS += $(MEDIA_DIR)/codec_g722.c $(MEDIA_DIR)/g722/g722_encode.c $(MEDIA_DIR)/g722/g722_decode.c
 MEDIA_CPPFLAGS += -DIMSD_WITH_G722
 endif
-MEDIA_TEST_SRCS := $(addprefix $(MEDIA_DIR)/test/,test_main.c t_rtp.c t_amr.c t_codec.c t_dtmf.c)
+MEDIA_TEST_SRCS := $(addprefix $(MEDIA_DIR)/test/,test_main.c t_rtp.c t_amr.c t_codec.c t_dtmf.c t_bridge.c)

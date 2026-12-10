@@ -32,4 +32,5 @@ void test_rtp(void);
 void test_amr(void);
 void test_codec(void);
 void test_dtmf(void);
+void test_bridge(void);
 #endif

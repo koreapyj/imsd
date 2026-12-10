@@ -129,6 +129,18 @@ void b2b_lan_cfg(bool wideband, struct sdpn_lan_cfg *lc)
 	lc->npref = n;
 }
 
+void b2b_lan_cfg_carrier(const struct sdpn_media *cm, struct sdpn_lan_cfg *lc)
+{
+	bool wb = cm ? cm->codec == SDPN_C_AMRWB : true;
+
+	b2b_lan_cfg(wb, lc);
+	if (cm && (cm->codec == SDPN_C_AMRWB || cm->codec == SDPN_C_AMRNB)) {
+		lc->amr_passthrough = cm->codec;
+		lc->amr_oa = cm->octet_align;
+		lc->amr_mode_set = cm->mode_set;
+	}
+}
+
 /* ---- calls ---- */
 
 struct b2b_call *b2b_call_new(bool out)
@@ -202,6 +214,7 @@ static void call_free(struct b2b_call *c)
 	ev_timer_free(c->t_ring);
 	b2b_live_free(c);
 	free(c->offer);
+	free(c->lan_offer);
 	free(c->ans);
 	free(c);
 }

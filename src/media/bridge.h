@@ -76,8 +76,10 @@ struct br_leg_cfg {
 	struct codec_params cp;	/* AMR: mode / modeset / dtx; Opus: bitrate etc. */
 	bool amr_oa;		/* octet-align=1 as answered (AMR only) */
 	int amr_cmr_tx;		/* CMR we put in outgoing AMR packets; default 15 (no request) */
-	uint8_t pt;		/* payload type of the codec */
+	uint8_t pt;		/* payload type of the codec (sent; also received unless pt_rx >= 0) */
+	int pt_rx;		/* received payload type of the codec, -1: same as pt */
 	int te_pt;		/* telephone-event payload type, -1: none */
+	int te_pt_rx;		/* received telephone-event payload type, -1: same as te_pt */
 	uint32_t te_clock;	/* telephone-event clock rate (8000 / 16000 / 48000); 0: codec clock */
 	/* Digits sent TOWARD this leg (relayed from the peer leg or from bridge_send_dtmf) are regenerated, not copied:
 	 * each plays for max(announced duration, dtmf_min_ms), at most dtmf_max_ms (a key still held is extended while its
@@ -225,6 +227,7 @@ struct bridge_leg_stats {
 
 struct bridge_stats {
 	struct bridge_leg_stats leg[2];
+	bool passthrough;	/* true when the running bridge relays AMR frames without transcoding */
 };
 
 /* Copy of the latest snapshot (taken by the media thread after every batch of packets). 0, or -1 for a NULL bridge. */

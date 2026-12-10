@@ -58,13 +58,12 @@ static void carrier_cfg(const struct b2b_call *c, struct br_leg_cfg *cfg)
 	cfg->cp.modeset = (uint16_t)m->mode_set;
 	cfg->amr_oa = m->octet_align;
 	cfg->pt = (uint8_t)m->pt_send;
+	cfg->pt_rx = m->pt_recv;
 	cfg->te_pt = m->dtmf_pt;
+	cfg->te_pt_rx = m->dtmf_pt_recv;
 	cfg->te_clock = m->dtmf_clock;
 	cfg->keepalive = true;			/* send first and keep the conntrack entry of the IMS netdev alive */
 	cfg->rx_timeout_ms = g->rtp_timeout_s * 1000u;
-	if (m->pt_recv != m->pt_send)
-		LOGW("call#%u: carrier uses payload type %d for sending and %d for receiving, the bridge handles %d", c->id,
-		     m->pt_recv, m->pt_send, m->pt_send);
 }
 
 static void client_cfg(const struct b2b_call *c, struct br_leg_cfg *cfg)
@@ -81,11 +80,16 @@ static void client_cfg(const struct b2b_call *c, struct br_leg_cfg *cfg)
 	cfg->has_remote = usable_remote(m);
 	cfg->learn = true;			/* the phone may sit behind a NAT / change its port */
 	cfg->codec = to_codec(m->codec);
+	cfg->cp.mode = -1;
+	cfg->cp.modeset = (uint16_t)m->mode_set;
 	cfg->cp.bitrate = g->opus_bitrate;
 	cfg->cp.complexity = g->opus_complexity;
 	cfg->cp.pcm_rate = 0;
+	cfg->amr_oa = m->octet_align;
 	cfg->pt = (uint8_t)m->pt_send;
+	cfg->pt_rx = m->pt_recv;
 	cfg->te_pt = m->dtmf_pt;
+	cfg->te_pt_rx = m->dtmf_pt_recv;
 	cfg->te_clock = m->dtmf_clock == 48000 ? 0 : m->dtmf_clock;
 	cfg->idle_ms = g->lan_probe_idle * 1000u;	/* b2b_live.c: BR_EV_RX_IDLE / BR_EV_RX_ACTIVE of the device */
 }
@@ -131,6 +135,15 @@ int b2b_bridge_up(struct b2b_call *c)
 		goto fail;
 	c->br = br;
 	c->br_started = true;
+	if (!c->pcm && !c->bench) {
+		bool pt = (c->cm.codec == SDPN_C_AMRWB || c->cm.codec == SDPN_C_AMRNB) &&
+			  c->cm.codec == c->lm.codec && c->cm.mode_set == c->lm.mode_set;
+
+		LOGI("call#%u: media bridge up: carrier %s (oa=%d ms=0x%x) <-> client %s (oa=%d ms=0x%x)%s",
+		     c->id, sdpn_codec_name(c->cm.codec), c->cm.octet_align, (unsigned)c->cm.mode_set,
+		     sdpn_codec_name(c->lm.codec), c->lm.octet_align, (unsigned)c->lm.mode_set,
+		     pt ? " [AMR passthrough]" : "");
+	}
 	return 0;
 fail:
 	bridge_destroy(br);

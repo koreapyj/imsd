@@ -22,6 +22,7 @@ struct amrc {
 	struct codec c;
 	void *enc, *dec;
 	bool dtx;
+	bool wb_primed;		/* AMR-WB decoder has seen a speech frame (guards against opencore-amrwb leading SID blast) */
 	enum amr_type type;
 };
 
@@ -57,15 +58,27 @@ static int amr_decode(struct codec *c, const uint8_t *data, size_t len, int16_t 
 		tmp[0] = AMR_FT_NO_DATA << 3;
 		bfi = 1;
 	} else {
+		unsigned ft;
 		int nb;
 
 		if (len < 1)
 			return -1;
-		nb = amr_frame_bytes(a->type, (data[0] >> 3) & 0x0f);
+		ft = (data[0] >> 3) & 0x0f;
+		nb = amr_frame_bytes(a->type, ft);
 		if (nb < 0 || len < (size_t)nb + 1)
 			return -1;
 		memset(tmp, 0, sizeof(tmp));
-		memcpy(tmp, data, (size_t)nb + 1);
+		if (a->type == AMR_WB && !a->wb_primed) {
+			if (ft == AMR_WB_FT_SID && nb >= 5 && amr_wb_sid_is_first(data)) {
+				tmp[0] = AMR_FT_NO_DATA << 3;
+			} else {
+				if (amr_ft_is_speech(AMR_WB, ft) || ft == AMR_WB_FT_SID)
+					a->wb_primed = true;
+				memcpy(tmp, data, (size_t)nb + 1);
+			}
+		} else {
+			memcpy(tmp, data, (size_t)nb + 1);
+		}
 	}
 	if (a->type == AMR_WB)
 		D_IF_decode(a->dec, tmp, pcm, bfi);

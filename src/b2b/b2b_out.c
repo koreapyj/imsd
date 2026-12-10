@@ -198,6 +198,7 @@ void b2b_out_invite(const struct lan_peer *p, struct txn_server *st, const struc
 		goto fail;
 	}
 	b2b_lan_cfg(!pcm, &lc);	/* the modem's PCM path is narrowband */
+	lc.allow_any_amr = !pcm;
 	b2b_new_origin(&org);
 	rc = sdpn_lan_answer(&lc, offer, &org, &c->lbound, c->ans, &c->lm);
 	if (rc < 0) {
@@ -245,7 +246,10 @@ void b2b_out_invite(const struct lan_peer *p, struct txn_server *st, const struc
 	c->ist = st;
 	txn_server_set_cb(st, srv_cb, c);
 	b2b_lan_reply(st, 100, NULL);
-	free(offer);
+	if (!pcm)
+		c->lan_offer = offer;	/* kept until carrier media arrives so we can match AMR passthrough */
+	else
+		free(offer);
 	b2b_notify(c, "new", 0, "");
 	return;
 fail:
@@ -266,6 +270,9 @@ void b2b_out_send_200(struct b2b_call *c)
 		return;
 	}
 	c->st = CS_ANSWERING;
+	c->ans_sent = true;
+	free(c->lan_offer);
+	c->lan_offer = NULL;
 	send_prov(c, 200, true);
 	if (txn_server_last_status(c->ist) == 200) {
 		uint32_t cs = 0;
@@ -315,6 +322,8 @@ static void out_early(struct b2b_call *c)
 	if (!c->bench && c->st == CS_SETUP && !c->ans_sent && c->ist) {
 		send_prov(c, 183, true);
 		c->ans_sent = true;
+		free(c->lan_offer);
+		c->lan_offer = NULL;
 		c->st = CS_EARLY;
 		b2b_notify(c, "early-media", 0, "");
 	}
@@ -333,6 +342,22 @@ static void out_media(struct b2b_call *c, const struct cc_event *ev)
 {
 	if (!c->br && !ev->media->valid)
 		return;
+	if (!c->pcm && !c->ans_sent && !c->br && c->lan_offer && ev->media && ev->media->valid) {
+		struct sdpn_lan_cfg lc;
+		struct sdp_origin org = c->ans->o;
+		struct sdp *ans2 = malloc(sizeof(*ans2));
+		struct sdpn_media lm2;
+
+		if (ans2) {
+			b2b_lan_cfg_carrier(ev->media, &lc);
+			if (sdpn_lan_answer(&lc, c->lan_offer, &org, &c->lbound, ans2, &lm2) == 0) {
+				*c->ans = *ans2;
+				c->lm = lm2;
+				c->lm_ok = true;
+			}
+			free(ans2);
+		}
+	}
 	b2b_carrier_media(c, ev->media);
 	if (!c->br) {
 		out_no_bridge(c);

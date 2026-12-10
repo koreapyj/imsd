@@ -45,6 +45,7 @@ int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(void); } T[] = {
 		{ "rtp", test_rtp }, { "amr", test_amr }, { "codec", test_codec }, { "dtmf", test_dtmf },
+		{ "bridge", test_bridge },
 	};
 	size_t i;
 	int a;

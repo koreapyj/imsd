@@ -236,7 +236,10 @@ int b2b_in_incoming(struct carrier_call *cc, const struct cc_incoming *in, void 
 		why = "out of memory";
 		goto fail;
 	}
-	b2b_lan_cfg(c->wideband, &lc);
+	if (!c->pcm && in->offered)
+		b2b_lan_cfg_carrier(in->offered, &lc);
+	else
+		b2b_lan_cfg(c->wideband, &lc);
 	b2b_new_origin(&org);
 	if (sdpn_lan_offer(&lc, &org, &c->lbound, c->offer) < 0) {
 		why = "cannot build the offer";

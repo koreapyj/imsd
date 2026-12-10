@@ -83,6 +83,7 @@ struct b2b_call {
 	bool rtx_initial;
 	struct lan_fork *fork;		/* IN: until LAN_FORK_DONE */
 	struct sdp *offer;		/* IN: our offer to the devices */
+	struct sdp *lan_offer;		/* OUT: client's initial offer until our answer SDP is sent (deferred AMR passthrough matching) */
 	struct sdp *ans;		/* OUT: our current answer to the client */
 	struct sdpn_media lm, cm;	/* negotiated legs */
 	bool lm_ok, cm_ok;
@@ -151,6 +152,7 @@ bool b2b_is_gm(const struct b2b_call *c);
 const struct carrier_backend *b2b_cur_backend(void);	/* the backend of new outgoing calls, NULL: none */
 void b2b_try_free(struct b2b_call *c);
 void b2b_lan_cfg(bool wideband, struct sdpn_lan_cfg *lc);
+void b2b_lan_cfg_carrier(const struct sdpn_media *cm, struct sdpn_lan_cfg *lc);
 const char *b2b_user_agent(void);
 
 /* ---- b2b_media.c ---- */

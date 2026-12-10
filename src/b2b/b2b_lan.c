@@ -315,7 +315,10 @@ static void lan_reinvite(struct b2b_call *c, struct txn_server *st, const struct
 			b2b_lan_reply(st, 400, "Warning: 399 imsd \"bad SDP\"\r\n");
 			goto out;
 		}
-		b2b_lan_cfg(c->pcm ? false : c->cm_ok ? c->cm.codec == SDPN_C_AMRWB : true, &lc);
+		if (!c->pcm && c->cm_ok)
+			b2b_lan_cfg_carrier(&c->cm, &lc);
+		else
+			b2b_lan_cfg(!c->pcm, &lc);
 		org = c->ans->o;
 		rc = sdpn_lan_answer(&lc, offer, &org, &c->lbound, ans, &lm);
 		if (rc < 0) {

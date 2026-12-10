@@ -60,8 +60,8 @@ int rtp_build(uint8_t *out, size_t outsz, bool marker, uint8_t pt, uint16_t seq,
 	out[9] = (uint8_t)(ssrc >> 16);
 	out[10] = (uint8_t)(ssrc >> 8);
 	out[11] = (uint8_t)ssrc;
-	if (plen)
-		memcpy(out + RTP_HDR_MIN, payload, plen);
+	if (plen && out + RTP_HDR_MIN != payload)
+		memmove(out + RTP_HDR_MIN, payload, plen);
 	return (int)(RTP_HDR_MIN + plen);
 }
 

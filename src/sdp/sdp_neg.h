@@ -134,6 +134,19 @@ struct sdpn_lan_cfg {
 	int opus_rate;			/* maxplaybackrate / sprop-maxcapturerate we announce; 0: 16000 wideband else 8000 */
 	int ptime;			/* 20 */
 	const char *session_name;	/* default "imsd" */
+	/* Optional AMR / AMR-WB passthrough toward LAN clients that advertise AMR (default SDPN_C_NONE = off):
+	 *   - sdpn_lan_offer(): prepends amr_passthrough (carrier's octet-align variant first, then the
+	 *     alternate octet-align variant, both carrying amr_mode_set when non-zero) ahead of pref[],
+	 *     plus telephone-event/16000 when AMR-WB.
+	 *   - sdpn_lan_answer(): prefers amr_passthrough when offered by the client with a compatible
+	 *     mode-set (preferring octet-align == amr_oa, falling back to the alternate OA since the bridge
+	 *     repacks BE<->OA losslessly), emitting amr_mode_set when non-zero; otherwise falls back to pref[]. */
+	enum sdpn_codec amr_passthrough;
+	bool amr_oa;
+	uint32_t amr_mode_set;		/* 0 = unrestricted */
+	int pt_amr_primary, pt_amr_alt;	/* 104, 100 (distinct from 8, 9, 101, 102, 107, 111) */
+	int pt_dtmf16;			/* 107 (offered with AMR-WB) */
+	bool allow_any_amr;		/* MO preliminary validation before carrier SDP: accept AMR-WB/AMR as fallback if no pref[] codec */
 };
 void sdpn_lan_cfg_default(struct sdpn_lan_cfg *c);
 

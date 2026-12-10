@@ -144,7 +144,7 @@ struct leg {
 	size_t acc_n;
 	/* receive */
 	struct rtp_stats rx;
-	bool in_have, in_last_dtx;
+	bool in_have, in_last_dtx, amr_wb_primed;
 	uint32_t in_ssrc, in_ts;
 	uint16_t in_seq;
 	int64_t in_dur;		/* duration of the previous packet in source ticks */
@@ -191,6 +191,7 @@ struct bridge {
 	enum bstate state;
 	struct leg leg[2];
 	struct bridge *next;
+	bool passthrough;	/* true: both legs are UDP AMR/AMR-WB with identical mode-set (lossless relay/repack, no codec) */
 	bool dirty, dead;
 	pthread_mutex_t stat_mu;
 	struct bridge_stats snap;
@@ -324,7 +325,9 @@ void br_leg_cfg_default(struct br_leg_cfg *c)
 	c->dir = BR_SENDRECV;
 	c->fd = -1;
 	c->amr_cmr_tx = AMR_CMR_NONE;
+	c->pt_rx = -1;
 	c->te_pt = -1;
+	c->te_pt_rx = -1;
 	c->dtmf_min_ms = 100;
 	c->dtmf_pause_ms = 60;
 	c->dtmf_max_ms = 2000;
@@ -836,12 +839,135 @@ static int gap_account(struct leg *src, struct leg *dst, const struct rtp_pkt *p
 
 static void cn_tick(struct leg *src, uint64_t now);
 
+/* Lossless AMR/AMR-WB passthrough (including BE <-> OA repacking via amr_parse + amr_build):
+ * no decode/encode/resample, no intermediate PLC or comfort noise; peer's own AMR decoder handles DTX/PLC. */
+static void forward_audio_passthrough(struct leg *src, struct leg *dst, const struct rtp_pkt *p)
+{
+	struct amr_pdu pdu;
+	unsigned nfr;
+	bool fwd = leg_can_tx(dst);
+	int64_t dur;
+
+	if (amr_parse(src->amr_t, src->cfg.amr_oa, p->payload, p->plen, &pdu) < 0) {
+		src->st.rx_bad++;
+		return;
+	}
+	/* Normalize speech-less leading AMR-WB SID_FIRST (FT=9, STI=0) to NO_DATA (FT=15): per 3GPP TS 26.193,
+	 * SID_FIRST carries no energy parameters and averages the previous 8 speech frames; before any speech or
+	 * SID_UPDATE arrives, it also triggers opencore-amrwb's unscaled log_en_hist reset bug (peak 32768 blast). */
+	if (src->amr_t == AMR_WB && !src->amr_wb_primed) {
+		unsigned i;
+
+		for (i = 0; i < pdu.n; i++) {
+			if (pdu.f[i].ft == AMR_WB_FT_SID && pdu.f[i].nbytes >= 5 && amr_wb_sid_is_first(pdu.f[i].data)) {
+				pdu.f[i].ft = AMR_FT_NO_DATA;
+				pdu.f[i].q = 0;
+				pdu.f[i].nbytes = 0;
+				amr_frame_finish(&pdu.f[i]);
+			} else if (amr_ft_is_speech(AMR_WB, pdu.f[i].ft) || pdu.f[i].ft == AMR_WB_FT_SID) {
+				src->amr_wb_primed = true;
+			}
+		}
+	}
+	nfr = pdu.n;
+	dur = (int64_t)nfr * src->ts_inc;
+
+	if (!src->in_have || p->h.ssrc != src->in_ssrc) {
+		src->in_have = true;
+		src->in_ssrc = p->h.ssrc;
+		dst->marker_pending = true;
+	} else {
+		int32_t sd = rtp_seq_diff(p->h.seq, src->in_seq);
+		int32_t delta;
+		int64_t extra;
+		unsigned ef = 0;
+
+		if (sd <= 0) {
+			src->st.rx_dropped++;
+			return;
+		}
+		delta = rtp_ts_diff(p->h.ts, src->in_ts);
+		extra = (int64_t)delta - src->in_dur;
+		if (delta <= 0 || extra >= 1000 * (int64_t)src->ts_inc) {
+			dst->marker_pending = true;
+		} else {
+			if (extra > 0)
+				ef = (unsigned)((extra + src->ts_inc / 2) / src->ts_inc);
+			if (sd > 1) {
+				unsigned lost = ef ? ef : (unsigned)(sd - 1);
+
+				if (lost > 1000)
+					lost = 1000;
+				if (fwd) {
+					unsigned rem = ka_absorb(dst, lost);
+
+					dst->tx.seq = (uint16_t)(dst->tx.seq + rem);
+					dst->tx.ts += rem * (uint32_t)dst->ts_inc;
+				}
+			} else if (ef && fwd) {
+				unsigned r = ka_absorb(dst, ef);
+
+				if (r) {
+					dst->tx.ts += r * (uint32_t)dst->ts_inc;
+					dst->marker_pending = true;
+				}
+			}
+		}
+	}
+
+	if (!fwd) {
+		dst->tx.ts += nfr * (uint32_t)dst->ts_inc;
+		dst->marker_pending = true;
+	} else {
+		dst->st.frames_out += nfr;
+		if (dtmf_gen_active(&dst->gen)) {
+			dst->tx.ts += nfr * (uint32_t)dst->ts_inc;
+			dst->marker_pending = true;
+		} else if (!dst->remote_valid) {
+			dst->st.tx_err++;
+		} else {
+			unsigned cmr = AMR_CMR_NONE;
+			int len;
+
+			if (pdu.cmr != AMR_CMR_NONE)
+				cmr = (unsigned)amr_mode_clamp(dst->amr_t, dst->modeset, (int)pdu.cmr);
+			else if (dst->cfg.amr_cmr_tx != AMR_CMR_NONE)
+				cmr = (unsigned)dst->cfg.amr_cmr_tx;
+			len = amr_build(dst->amr_t, dst->cfg.amr_oa, cmr, pdu.f, pdu.n, E.txbuf + RTP_HDR_MIN,
+					sizeof(E.txbuf) - RTP_HDR_MIN);
+			if (len < 0) {
+				dst->st.tx_err++;
+			} else {
+				bool mark = dst->marker_pending || p->h.marker;
+				uint16_t seq = rtp_tx_next(&dst->tx, dst->tx.ts, (size_t)len);
+				int tl = rtp_build(E.txbuf, sizeof(E.txbuf), mark, dst->cfg.pt, seq, dst->tx.ts,
+						   dst->tx.ssrc, E.txbuf + RTP_HDR_MIN, (size_t)len);
+
+				dst->marker_pending = false;
+				dst->tx.ts += nfr * (uint32_t)dst->ts_inc;
+				if (tl > 0) {
+					leg_send(dst, E.txbuf, (size_t)tl);
+					leg_real_tx(dst);
+				}
+			}
+		}
+	}
+	src->in_seq = p->h.seq;
+	src->in_ts = p->h.ts;
+	src->in_dur = dur;
+}
+
 static void forward_audio(struct leg *src, struct leg *dst, const struct rtp_pkt *p)
 {
 	struct amr_pdu pdu;
 	unsigned nfr = 1, fill, i;
 	bool fwd = leg_can_tx(dst);
 	int64_t dur = 0;
+
+	if (src->br->passthrough) {
+		forward_audio_passthrough(src, dst, p);
+		return;
+	}
 
 	if (src->is_amr) {
 		if (amr_parse(src->amr_t, src->cfg.amr_oa, p->payload, p->plen, &pdu) < 0) {
@@ -939,8 +1065,13 @@ static void leg_rx(struct leg *l)
 			l->st.rx_bad++;
 			continue;
 		}
-		is_te = l->cfg.te_pt >= 0 && p.h.pt == (uint8_t)l->cfg.te_pt;
-		is_media = p.h.pt == l->cfg.pt;
+		{
+			int te_rx = l->cfg.te_pt_rx >= 0 ? l->cfg.te_pt_rx : l->cfg.te_pt;
+			int pt_rx = l->cfg.pt_rx >= 0 ? l->cfg.pt_rx : (int)l->cfg.pt;
+
+			is_te = te_rx >= 0 && p.h.pt == (uint8_t)te_rx;
+			is_media = p.h.pt == (uint8_t)pt_rx;
+		}
 		if (!is_te && !is_media) {
 			l->st.rx_dropped++;
 			continue;
@@ -1178,6 +1309,8 @@ static void snapshot(struct bridge *br)
 	int i;
 	struct bridge_stats s;
 
+	memset(&s, 0, sizeof(s));
+	s.passthrough = br->state == BS_RUNNING && br->passthrough;
 	for (i = 0; i < 2; i++) {
 		struct leg *l = &br->leg[i];
 
@@ -1201,6 +1334,7 @@ static void bridge_halt(struct bridge *br, bool notify, bool close_fds)
 
 	/* idempotent: also used to unwind a failed start; own_fd sockets are closed only when the bridge is destroyed */
 	br->state = BS_STOPPED;
+	br->passthrough = false;
 	for (i = 0; i < 2; i++) {
 		struct leg *l = &br->leg[i];
 
@@ -1233,13 +1367,31 @@ static void bridge_fail(struct bridge *br, const char *msg)
 	bridge_fail_e(br, msg, 0);
 }
 
+static bool can_passthrough(const struct bridge *br)
+{
+	const struct br_leg_cfg *a = &br->leg[0].cfg, *b = &br->leg[1].cfg;
+	enum amr_type t;
+	uint16_t ma, mb;
+
+	if (a->kind != BR_LEG_UDP || b->kind != BR_LEG_UDP)
+		return false;
+	if (a->codec != b->codec || (a->codec != CODEC_AMRNB && a->codec != CODEC_AMRWB))
+		return false;
+	t = a->codec == CODEC_AMRWB ? AMR_WB : AMR_NB;
+	ma = a->cp.modeset ? a->cp.modeset : amr_modeset_all(t);
+	mb = b->cp.modeset ? b->cp.modeset : amr_modeset_all(t);
+	return ma == mb;
+}
+
 static void bridge_begin(struct bridge *br)
 {
 	int rate[2], i;
 	uint64_t now = mono_ms();
+	bool pt;
 
 	if (br->state == BS_RUNNING)
 		return;
+	pt = can_passthrough(br);
 	for (i = 0; i < 2; i++) {
 		struct br_leg_cfg *c = &br->leg[i].cfg;
 
@@ -1247,7 +1399,7 @@ static void bridge_begin(struct bridge *br)
 			return bridge_fail(br, "leg not configured");
 		if (c->kind == BR_LEG_UDP && c->fd < 0)
 			return bridge_fail(br, "leg has no socket");
-		if (c->kind == BR_LEG_UDP && !codec_available(c->codec))
+		if (c->kind == BR_LEG_UDP && !pt && !codec_available(c->codec))
 			return bridge_fail(br, "codec not available");
 		if ((c->kind == BR_LEG_PCM || c->kind == BR_LEG_PCMDEV) && c->pcm_rate != 8000 && c->pcm_rate != 16000)
 			return bridge_fail(br, "bad pcm rate");
@@ -1263,6 +1415,7 @@ static void bridge_begin(struct bridge *br)
 	}
 	if (rate[0] != rate[1] && rate[0] != 2 * rate[1] && rate[1] != 2 * rate[0])
 		return bridge_fail(br, "unsupported sample rate conversion");
+	br->passthrough = pt;
 	for (i = 0; i < 2; i++) {
 		struct leg *l = &br->leg[i];
 		struct codec_params cp = l->cfg.cp;
@@ -1282,15 +1435,23 @@ static void bridge_begin(struct bridge *br)
 		l->codec = NULL;
 		l->is_amr = false;
 		if (l->cfg.kind == BR_LEG_UDP) {
-			cp.pcm_rate = rate[i];
-			l->codec = codec_create(l->cfg.codec, &cp);
-			if (!l->codec)
-				return bridge_fail(br, "codec create failed");
-			l->clock = codec_rtp_clock(l->codec);
-			l->ts_inc = codec_ts_per_frame(l->codec);
-			l->frame_samples = codec_frame_samples(l->codec);
-			l->is_amr = l->cfg.codec == CODEC_AMRNB || l->cfg.codec == CODEC_AMRWB;
-			l->amr_t = l->cfg.codec == CODEC_AMRWB ? AMR_WB : AMR_NB;
+			if (pt) {
+				l->is_amr = true;
+				l->amr_t = l->cfg.codec == CODEC_AMRWB ? AMR_WB : AMR_NB;
+				l->clock = l->amr_t == AMR_WB ? 16000 : 8000;
+				l->ts_inc = l->amr_t == AMR_WB ? 320 : 160;
+				l->frame_samples = l->ts_inc;
+			} else {
+				cp.pcm_rate = rate[i];
+				l->codec = codec_create(l->cfg.codec, &cp);
+				if (!l->codec)
+					return bridge_fail(br, "codec create failed");
+				l->clock = codec_rtp_clock(l->codec);
+				l->ts_inc = codec_ts_per_frame(l->codec);
+				l->frame_samples = codec_frame_samples(l->codec);
+				l->is_amr = l->cfg.codec == CODEC_AMRNB || l->cfg.codec == CODEC_AMRWB;
+				l->amr_t = l->cfg.codec == CODEC_AMRWB ? AMR_WB : AMR_NB;
+			}
 			l->modeset = cp.modeset ? cp.modeset : (l->is_amr ? amr_modeset_all(l->amr_t) : 0);
 			if (l->is_amr && (l->cfg.amr_cmr_tx < 0 || l->cfg.amr_cmr_tx > 15))
 				l->cfg.amr_cmr_tx = AMR_CMR_NONE;
@@ -1312,6 +1473,7 @@ static void bridge_begin(struct bridge *br)
 		l->in_have = false;
 		l->in_dur = 0;
 		l->in_last_dtx = false;
+		l->amr_wb_primed = false;
 		cn_reset(l);
 		l->first_rx_sent = l->timeout_fired = l->idle_fired = false;
 		l->start_ms = l->last_rx_ms = l->pkt_ms = now;
